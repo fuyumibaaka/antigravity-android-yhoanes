@@ -2,11 +2,14 @@
  * custom_models.js — Custom OpenAI-compatible Base URL + API Key + Auto-Scan
  * Models overlay for Antigravity for Android (web/src.manifest IIFE bundle).
  *
- * Fixes:
- * - Prevents MutationObserver infinite loop (freeze) when Model menu opens by
- *   using a debounced scheduler, `isMutating` guard, and signature check.
- * - Lets users pick any scanned model + Thinking effort directly inside the
- *   Providers modal (with search filter) OR from the Model picker dropdown.
+ * - Stores provider configs in localStorage (`agy_custom_providers_v1`)
+ * - User picks/checks WHICH scanned models appear in the Antigravity Model menu
+ *   (`pinnedKeys` in `agy_custom_model_state_v1`).
+ * - Prevents MutationObserver infinite loop (freeze) via `isMutating` guard,
+ *   120ms debounce, and `data-agy-cm-sig` signature check.
+ * - Clean inline SVG icons for DeepSeek, GPT/OpenAI, Claude, Gemini, GLM,
+ *   MiniMax, Muse, and generic fallback.
+ * - Non-destructive visual label sync on the composer model button.
  */
 'use strict';
 
@@ -45,12 +48,33 @@ let providers = loadJson(STORE_KEY, DEFAULT_PROVIDERS);
 let state = loadJson(STATE_KEY, {
   active: null, // { providerId, modelId, effort }
   effortByModel: {},
+  pinnedKeys: [], // ['providerId::modelId']
   lastScanAt: 0
 });
+if (!Array.isArray(state.pinnedKeys)) state.pinnedKeys = [];
+if (!state.effortByModel) state.effortByModel = {};
 
 let isMutating = false;
 let enhanceTimer = null;
 let modelFilter = '';
+
+function modelKey(providerId, modelId) {
+  return `${providerId}::${modelId}`;
+}
+
+function isPinned(providerId, modelId) {
+  return state.pinnedKeys.includes(modelKey(providerId, modelId));
+}
+
+function togglePin(providerId, modelId, forceState) {
+  const k = modelKey(providerId, modelId);
+  const idx = state.pinnedKeys.indexOf(k);
+  const want = typeof forceState === 'boolean' ? forceState : idx === -1;
+  if (want && idx === -1) state.pinnedKeys.push(k);
+  if (!want && idx !== -1) state.pinnedKeys.splice(idx, 1);
+  saveJson(STATE_KEY, state);
+  enhanceAllMenus(true);
+}
 
 function normalizeBaseUrl(url) {
   return String(url || '').trim().replace(/\/+$/, '');
@@ -63,16 +87,30 @@ function candidateModelUrls(baseUrl) {
   return [b + '/v1/models', b + '/models'];
 }
 
-function providerMeta(modelId) {
+function providerSvg(modelId) {
   const s = String(modelId || '').toLowerCase();
-  if (s.includes('deepseek')) return { tag: 'DS', color: '#38bdf8' };
-  if (s.includes('gpt') || s.includes('o1') || s.includes('o3')) return { tag: 'GP', color: '#cbd5e1' };
-  if (s.includes('claude')) return { tag: 'CL', color: '#fb923c' };
-  if (s.includes('gemini')) return { tag: 'GM', color: '#60a5fa' };
-  if (s.includes('glm')) return { tag: 'GL', color: '#818cf8' };
-  if (s.includes('minimax')) return { tag: 'MM', color: '#f43f5e' };
-  if (s.includes('muse')) return { tag: 'MS', color: '#e2e8f0' };
-  return { tag: 'AI', color: '#94a3b8' };
+  if (s.includes('deepseek')) {
+    return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none"><path d="M4 14.5c2.2-5 7.5-7.5 13-5.8 1.2.4 2.2 1.2 3 2.3-1.4 0-2.6.5-3.5 1.3-.8 3.2-3.4 5.7-7.2 6.2-2.6.3-4.6-.7-5.3-4Z" fill="#38bdf8"/><circle cx="13.5" cy="11.5" r="1.1" fill="#0b0e17"/></svg>';
+  }
+  if (s.includes('gpt') || s.includes('o1') || s.includes('o3')) {
+    return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#e2e8f0" stroke-width="1.6"><circle cx="12" cy="12" r="7.5"/><path d="M12 4.5v15M4.5 12h15M6.7 6.7l10.6 10.6M17.3 6.7L6.7 17.3" stroke-opacity="0.7"/></svg>';
+  }
+  if (s.includes('claude')) {
+    return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#fb923c" stroke-width="2" stroke-linecap="round"><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4"/></svg>';
+  }
+  if (s.includes('gemini')) {
+    return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none"><path d="M12 2.5C13 8.2 15.8 11 21.5 12 15.8 13 13 15.8 12 21.5 11 15.8 8.2 13 2.5 12 8.2 11 11 8.2 12 2.5Z" fill="#60a5fa"/></svg>';
+  }
+  if (s.includes('glm')) {
+    return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none"><circle cx="12" cy="5.5" r="2" fill="#818cf8"/><circle cx="18" cy="12" r="2" fill="#60a5fa"/><circle cx="12" cy="18.5" r="2" fill="#818cf8"/><circle cx="6" cy="12" r="2" fill="#38bdf8"/><circle cx="12" cy="12" r="2.2" fill="#e2e8f0"/></svg>';
+  }
+  if (s.includes('minimax')) {
+    return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#f43f5e" stroke-width="2.2" stroke-linecap="round"><path d="M5 15V9M9.5 18V6M14.5 16V8M19 14v-4"/></svg>';
+  }
+  if (s.includes('muse')) {
+    return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#e2e8f0" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="6.5"/><path d="M7 17L17 7"/></svg>';
+  }
+  return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none"><circle cx="12" cy="12" r="6" stroke="#94a3b8" stroke-width="1.8"/><circle cx="12" cy="12" r="2" fill="#38bdf8"/></svg>';
 }
 
 function escapeAttr(s) {
@@ -101,10 +139,15 @@ function listEnabledModels() {
   return list;
 }
 
+function listMenuModels() {
+  const all = listEnabledModels();
+  const pinned = all.filter(({ p, m }) => isPinned(p.id, m.id));
+  return pinned;
+}
+
 function currentSignature() {
   const act = state.active ? `${state.active.providerId}:${state.active.modelId}:${state.active.effort}` : 'none';
-  const count = listEnabledModels().length;
-  return `${act}|${count}|${state.lastScanAt}`;
+  return `${act}|${state.pinnedKeys.join(',')}|${state.lastScanAt}`;
 }
 
 async function fetchModelsForProvider(p) {
@@ -168,8 +211,12 @@ function setActiveCustomModel(providerId, modelId, effort) {
   const eff = effort || getEffort(modelId);
   state.effortByModel[modelId] = eff;
   state.active = { providerId, modelId, effort: eff };
+  if (!isPinned(providerId, modelId)) {
+    state.pinnedKeys.push(modelKey(providerId, modelId));
+  }
   saveJson(STATE_KEY, state);
   updateComposerChip();
+  syncComposerButton();
   enhanceAllMenus(true);
   const modal = document.getElementById('agy-cm-modal');
   if (modal && modal.classList.contains('open')) {
@@ -207,14 +254,14 @@ function injectStyles() {
     }
     .agy-cm-row:hover { background: rgba(255,255,255,0.08); }
     .agy-cm-row.active { background: rgba(56,189,248,0.14); }
-    .agy-cm-dot {
-      width: 18px; height: 18px; border-radius: 4px; font-size: 9px; font-weight: 700;
-      display: inline-flex; align-items: center; justify-content: center;
-      color: #0b0e17; flex-shrink: 0;
+    .agy-cm-ico {
+      width: 18px; height: 18px; display: inline-flex;
+      align-items: center; justify-content: center; flex-shrink: 0;
     }
     .agy-cm-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .agy-cm-eff { color: #9ca3af; font-size: 12px; }
-    .agy-cm-check { color: #38bdf8; font-size: 12px; margin-left: 2px; }
+    .agy-cm-check { color: #e5e7eb; font-size: 12px; margin-left: 2px; }
+    .agy-cm-pin { width: 15px; height: 15px; accent-color: #38bdf8; cursor: pointer; flex-shrink: 0; }
     .agy-cm-refresh {
       margin-left: auto; background: transparent; border: 0; color: #9ca3af;
       cursor: pointer; font-size: 14px; padding: 2px 6px; border-radius: 4px;
@@ -248,7 +295,9 @@ function injectStyles() {
       background: #16181d; border: 1px solid rgba(255,255,255,0.12);
       border-radius: 12px; padding: 14px; color: #e5e7eb; font-size: 13px;
     }
-    .agy-cm-card input {
+    .agy-cm-card input[type="text"],
+    .agy-cm-card input[type="password"],
+    .agy-cm-card input:not([type]) {
       width: 100%; background: #0d0f13; border: 1px solid rgba(255,255,255,0.12);
       color: #f3f4f6; border-radius: 6px; padding: 7px 9px; margin: 4px 0 8px; font-size: 12px;
     }
@@ -275,6 +324,11 @@ function injectStyles() {
     }
     .agy-cm-eff-pill.active {
       background: rgba(56,189,248,0.2); color: #38bdf8; border-color: rgba(56,189,248,0.45);
+    }
+    .agy-cm-composer-overlay {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 12px; color: #f3f4f6; margin-left: 2px;
+      max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
   `;
   document.head.appendChild(st);
@@ -307,7 +361,8 @@ function openEffortPop(anchorEl, providerId, modelId) {
     pop.appendChild(r);
   }
   document.body.appendChild(pop);
-  const left = Math.min(window.innerWidth - 156, Math.max(8, rect.right + 6));
+  const preferRight = rect.right + 150 < window.innerWidth;
+  const left = preferRight ? rect.right + 6 : Math.max(8, Math.min(window.innerWidth - 156, rect.right - 150));
   const top = Math.min(window.innerHeight - 230, Math.max(8, rect.top));
   pop.style.left = left + 'px';
   pop.style.top = top + 'px';
@@ -372,33 +427,22 @@ function renderCustomSection(container, force) {
       }
     }
 
-    const list = listEnabledModels();
+    const list = listMenuModels();
     const sec = document.createElement('div');
     sec.className = 'agy-cm-section';
 
-    const sep = document.createElement('div');
-    sep.className = 'agy-cm-sep';
-    sec.appendChild(sep);
+    if (list.length) {
+      const sep = document.createElement('div');
+      sep.className = 'agy-cm-sep';
+      sec.appendChild(sep);
 
-    if (!list.length) {
-      const empty = document.createElement('div');
-      empty.className = 'agy-cm-row';
-      empty.style.color = '#9ca3af';
-      empty.textContent = '+ Configure custom Base URL / API Key';
-      empty.onclick = (e) => {
-        e.stopPropagation();
-        openModal();
-      };
-      sec.appendChild(empty);
-    } else {
       for (const { p, m } of list) {
-        const meta = providerMeta(m.id);
         const eff = getEffort(m.id);
         const isAct = state.active && state.active.providerId === p.id && state.active.modelId === m.id;
         const row = document.createElement('div');
         row.className = 'agy-cm-row' + (isAct ? ' active' : '');
         row.innerHTML =
-          `<span class="agy-cm-dot" style="background:${meta.color}">${meta.tag}</span>` +
+          `<span class="agy-cm-ico">${providerSvg(m.id)}</span>` +
           `<span class="agy-cm-name">${escapeAttr(m.label)}</span>` +
           `<span class="agy-cm-eff">${eff}</span>` +
           (isAct ? '<span class="agy-cm-check">✓</span>' : '') +
@@ -410,17 +454,18 @@ function renderCustomSection(container, force) {
         };
         sec.appendChild(row);
       }
-      const manage = document.createElement('div');
-      manage.className = 'agy-cm-row';
-      manage.style.color = '#9ca3af';
-      manage.style.fontSize = '12px';
-      manage.textContent = '⚙ Manage Providers / Scan';
-      manage.onclick = (e) => {
-        e.stopPropagation();
-        openModal();
-      };
-      sec.appendChild(manage);
     }
+
+    const manage = document.createElement('div');
+    manage.className = 'agy-cm-row';
+    manage.style.color = '#9ca3af';
+    manage.style.fontSize = '12px';
+    manage.textContent = list.length ? '⚙ Pick / Scan Custom Models' : '+ Pick Custom Models (Scan / Base URL)';
+    manage.onclick = (e) => {
+      e.stopPropagation();
+      openModal();
+    };
+    sec.appendChild(manage);
 
     const usageEl = Array.from(container.querySelectorAll('div, button, span')).find(
       (x) => x.children.length === 0 && x.textContent.trim() === 'View Usage'
@@ -436,11 +481,42 @@ function renderCustomSection(container, force) {
   }
 }
 
+function syncComposerButton() {
+  if (!state.active) return;
+  const sig = `${state.active.modelId}|${state.active.effort}`;
+  const btns = document.querySelectorAll('button');
+  for (const b of btns) {
+    if (b.closest('#agy-cm-modal') || b.closest('#agy-cm-effort-pop') || b.id === 'agy-cm-fab') continue;
+    const t = (b.textContent || '').trim();
+    if (!/(Gemini|Claude|Orchestrator|DeepSeek|GPT|GLM|MiniMax|Muse)/i.test(t)) continue;
+    if (!/(Low|Medium|High|Extra|Max)/i.test(t)) continue;
+    if (b.dataset.agyCmBtnSig === sig) continue;
+    isMutating = true;
+    try {
+      let ov = b.querySelector('.agy-cm-composer-overlay');
+      if (!ov) {
+        Array.from(b.childNodes).forEach((ch) => {
+          if (ch.nodeType === 1) ch.style.display = 'none';
+          else if (ch.nodeType === 3 && ch.textContent.trim()) ch.textContent = '';
+        });
+        ov = document.createElement('span');
+        ov.className = 'agy-cm-composer-overlay';
+        b.appendChild(ov);
+      }
+      ov.innerHTML = `${providerSvg(state.active.modelId)}<span>${escapeAttr(state.active.modelId)}</span><span class="agy-cm-eff">${escapeAttr(state.active.effort)}</span>`;
+      b.dataset.agyCmBtnSig = sig;
+    } finally {
+      isMutating = false;
+    }
+  }
+}
+
 function enhanceAllMenus(force) {
   if (isMutating) return;
   for (const c of findModelMenuContainers()) {
     renderCustomSection(c, !!force);
   }
+  syncComposerButton();
 }
 
 function scheduleEnhance() {
@@ -454,11 +530,7 @@ function scheduleEnhance() {
 function updateComposerChip() {
   const fab = document.getElementById('agy-cm-fab');
   if (!fab) return;
-  if (state.active) {
-    fab.textContent = `${state.active.modelId} · ${state.active.effort}`;
-  } else {
-    fab.textContent = '⚙ Providers';
-  }
+  fab.textContent = '⚙ Providers';
 }
 
 function renderModelPickerList(box) {
@@ -472,16 +544,45 @@ function renderModelPickerList(box) {
     return;
   }
   for (const { p, m } of filtered) {
-    const meta = providerMeta(m.id);
     const eff = getEffort(m.id);
+    const pinned = isPinned(p.id, m.id);
     const isAct = state.active && state.active.providerId === p.id && state.active.modelId === m.id;
     const row = document.createElement('div');
     row.className = 'agy-cm-row' + (isAct ? ' active' : '');
-    row.innerHTML =
-      `<span class="agy-cm-dot" style="background:${meta.color}">${meta.tag}</span>` +
-      `<span class="agy-cm-name">${escapeAttr(m.label)}</span>` +
-      `<span class="agy-cm-eff">${eff}</span>` +
-      (isAct ? '<span class="agy-cm-check">✓</span>' : '');
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'agy-cm-pin';
+    cb.checked = pinned;
+    cb.title = 'Show in Model menu';
+    cb.onclick = (e) => {
+      e.stopPropagation();
+      togglePin(p.id, m.id, cb.checked);
+    };
+
+    const ico = document.createElement('span');
+    ico.className = 'agy-cm-ico';
+    ico.innerHTML = providerSvg(m.id);
+
+    const nm = document.createElement('span');
+    nm.className = 'agy-cm-name';
+    nm.textContent = m.label;
+
+    const ef = document.createElement('span');
+    ef.className = 'agy-cm-eff';
+    ef.textContent = eff;
+
+    row.appendChild(cb);
+    row.appendChild(ico);
+    row.appendChild(nm);
+    row.appendChild(ef);
+    if (isAct) {
+      const ck = document.createElement('span');
+      ck.className = 'agy-cm-check';
+      ck.textContent = '✓';
+      row.appendChild(ck);
+    }
+
     row.onclick = () => {
       setActiveCustomModel(p.id, m.id, eff);
     };
@@ -516,8 +617,8 @@ function renderModalBody(body, statusEl) {
     box.className = 'agy-cm-pbox';
     box.innerHTML = `
       <label><input type="checkbox" data-f="enabled" ${p.enabled ? 'checked' : ''} style="width:auto;margin-right:6px">Enabled</label>
-      <input placeholder="Provider name (e.g. DeepSeek / OpenAI / OneAPI)" data-f="name" value="${escapeAttr(p.name)}">
-      <input placeholder="Base URL (e.g. https://api.openai.com/v1)" data-f="baseUrl" value="${escapeAttr(p.baseUrl)}">
+      <input type="text" placeholder="Provider name (e.g. DeepSeek / OpenAI / OneAPI)" data-f="name" value="${escapeAttr(p.name)}">
+      <input type="text" placeholder="Base URL (e.g. https://api.openai.com/v1)" data-f="baseUrl" value="${escapeAttr(p.baseUrl)}">
       <input type="password" placeholder="API Key (Bearer token)" data-f="apiKey" value="${escapeAttr(p.apiKey)}">
       <div style="font-size:11px;color:#9ca3af;margin-bottom:6px">Models cached: ${(p.models || []).length}${p.lastError ? ' · error: ' + p.lastError : ''}</div>
       <button class="agy-cm-btn danger" data-act="del">Remove</button>
@@ -566,9 +667,12 @@ function ensureModalAndFab() {
         </div>
         <div id="agy-cm-status" style="font-size:11px;color:#9ca3af;margin:8px 0"></div>
         <div class="agy-cm-sep" style="margin:10px 0"></div>
-        <strong style="font-size:13px">Select Scanned Model</strong>
+        <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
+          <strong style="font-size:13px">Check models to show in Model menu</strong>
+          <button class="agy-cm-btn ghost" id="agy-cm-clear" style="margin-left:auto;margin-right:0;padding:3px 7px;font-size:11px">Clear</button>
+        </div>
         <div class="agy-cm-eff-bar" id="agy-cm-eff-bar"></div>
-        <input id="agy-cm-search" placeholder="Search model (e.g. deepseek, gpt, glm, claude)..." />
+        <input id="agy-cm-search" type="text" placeholder="Search model (e.g. deepseek, gpt, glm, claude)..." />
         <div id="agy-cm-models"></div>
       </div>
     `;
@@ -577,6 +681,12 @@ function ensureModalAndFab() {
     };
     document.body.appendChild(modal);
     modal.querySelector('#agy-cm-close').onclick = () => modal.classList.remove('open');
+    modal.querySelector('#agy-cm-clear').onclick = () => {
+      state.pinnedKeys = [];
+      saveJson(STATE_KEY, state);
+      renderModelPickerList(modal.querySelector('#agy-cm-models'));
+      enhanceAllMenus(true);
+    };
     modal.querySelector('#agy-cm-add').onclick = () => {
       providers.push({
         id: 'prov-' + Date.now(),
@@ -593,7 +703,7 @@ function ensureModalAndFab() {
       const st = modal.querySelector('#agy-cm-status');
       st.textContent = 'Scanning /v1/models...';
       const r = await scanAllProviders();
-      st.textContent = `Done: ${r.total} model(s) found, ${r.errors} provider error(s).`;
+      st.textContent = `Done: ${r.total} model(s) found, ${r.errors} provider error(s). Check models below.`;
       renderModalBody(modal.querySelector('#agy-cm-list'), st);
       renderModelPickerList(modal.querySelector('#agy-cm-models'));
       renderEffortBar(modal.querySelector('#agy-cm-eff-bar'));
