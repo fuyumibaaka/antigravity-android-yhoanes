@@ -4,11 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       edition:
-        description: 'Build edition (standard, bypass, or both)'
+        description: 'Build edition (dev = com.agy.dev port 45158, standard, bypass, or both)'
         required: false
-        default: 'standard'
+        default: 'dev'
         type: choice
         options:
+          - dev
           - standard
           - bypass
           - both
@@ -118,7 +119,10 @@ jobs:
 
       - name: Build APK
         run: |
-          EDITION="${{ inputs.edition || 'standard' }}"
+          EDITION="${{ inputs.edition || 'dev' }}"
+          if [ "$EDITION" = "dev" ]; then
+            bash build.sh --dev
+          fi
           if [ "$EDITION" = "standard" ] || [ "$EDITION" = "both" ]; then
             bash build.sh
           fi
