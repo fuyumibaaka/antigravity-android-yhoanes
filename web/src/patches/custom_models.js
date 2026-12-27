@@ -1,22 +1,25 @@
 /*
  * custom_models.js — Custom OpenAI-compatible Base URL + API Key + Auto-Scan
- * Models overlay for Antigravity for Android (web/src.manifest IIFE bundle).
+ * Models + Direct Custom Chat + Local Wallpaper Dimmer for Antigravity Android.
  *
- * - Stores provider configs in localStorage (`agy_custom_providers_v1`)
- * - User picks/checks WHICH scanned models appear in the Antigravity Model menu
- *   (`pinnedKeys` in `agy_custom_model_state_v1`).
- * - Prevents MutationObserver infinite loop (freeze) via `isMutating` guard,
- *   120ms debounce, and `data-agy-cm-sig` signature check.
- * - Clean inline SVG icons for DeepSeek, GPT/OpenAI, Claude, Gemini, GLM,
- *   MiniMax, Muse, and generic fallback.
- * - Non-destructive visual label sync on the composer model button.
+ * Fixes:
+ * - Never overwrites built-in Google/Claude model rows inside the Model menu.
+ * - Inserts pinned custom models strictly above "View Usage" (keeps Google
+ *   models like Gemini Neon / Carbon / Helium / Hydrogen intact).
+ * - Adds Direct Custom Chat drawer calling POST {baseUrl}/chat/completions
+ *   (with CORS fallback via http://127.0.0.1:8046) so selected custom models
+ *   genuinely answer instead of falling back to language_server (Gemini Neon).
+ * - Adds local Wallpaper picker + dark scrim slider (stored on-device only).
+ * - Moves floating pill out of the way of menu rows.
  */
 'use strict';
 
 const STORE_KEY = 'agy_custom_providers_v1';
 const STATE_KEY = 'agy_custom_model_state_v1';
+const WALL_KEY = 'agy_custom_wallpaper_v1';
 const PROXY_FALLBACK = 'http://127.0.0.1:8046';
 const EFFORTS = ['Low', 'Medium', 'High', 'Extra', 'Max'];
+const EFFORT_MAP = { Low: 'low', Medium: 'medium', High: 'high', Extra: 'high', Max: 'high' };
 
 const DEFAULT_PROVIDERS = [
   {
@@ -48,12 +51,15 @@ let providers = loadJson(STORE_KEY, DEFAULT_PROVIDERS);
 let state = loadJson(STATE_KEY, {
   active: null, // { providerId, modelId, effort }
   effortByModel: {},
-  pinnedKeys: [], // ['providerId::modelId']
+  pinnedKeys: [],
   lastScanAt: 0
 });
 if (!Array.isArray(state.pinnedKeys)) state.pinnedKeys = [];
 if (!state.effortByModel) state.effortByModel = {};
 
+let wallpaper = loadJson(WALL_KEY, { dataUrl: '', dim: 0.72, enabled: false });
+let chatMessages = [];
+let chatBusy = false;
 let isMutating = false;
 let enhanceTimer = null;
 let modelFilter = '';
@@ -80,11 +86,11 @@ function normalizeBaseUrl(url) {
   return String(url || '').trim().replace(/\/+$/, '');
 }
 
-function candidateModelUrls(baseUrl) {
+function candidateUrls(baseUrl, suffix) {
   const b = normalizeBaseUrl(baseUrl);
   if (!b) return [];
-  if (/\/v1$/i.test(b)) return [b + '/models'];
-  return [b + '/v1/models', b + '/models'];
+  if (/\/v1$/i.test(b)) return [b + suffix];
+  return [b + '/v1' + suffix, b + suffix];
 }
 
 function providerSvg(modelId) {
@@ -140,9 +146,7 @@ function listEnabledModels() {
 }
 
 function listMenuModels() {
-  const all = listEnabledModels();
-  const pinned = all.filter(({ p, m }) => isPinned(p.id, m.id));
-  return pinned;
+  return listEnabledModels().filter(({ p, m }) => isPinned(p.id, m.id));
 }
 
 function currentSignature() {
@@ -150,11 +154,30 @@ function currentSignature() {
   return `${act}|${state.pinnedKeys.join(',')}|${state.lastScanAt}`;
 }
 
+function applyWallpaper() {
+  let bg = document.getElementById('agy-cm-wall');
+  if (!bg) {
+    bg = document.createElement('div');
+    bg.id = 'agy-cm-wall';
+    document.body.insertBefore(bg, document.body.firstChild);
+  }
+  if (wallpaper.enabled && wallpaper.dataUrl) {
+    const d = Math.max(0.25, Math.min(0.95, Number(wallpaper.dim) || 0.72));
+    bg.style.display = 'block';
+    bg.style.backgroundImage = `linear-gradient(rgba(6,8,14,${d}), rgba(6,8,14,${d})), url("${wallpaper.dataUrl}")`;
+    document.documentElement.classList.add('agy-cm-has-wall');
+  } else {
+    bg.style.display = 'none';
+    bg.style.backgroundImage = 'none';
+    document.documentElement.classList.remove('agy-cm-has-wall');
+  }
+}
+
 async function fetchModelsForProvider(p) {
   const headers = {};
   if (p.apiKey) headers['Authorization'] = 'Bearer ' + p.apiKey.trim();
 
-  for (const url of candidateModelUrls(p.baseUrl)) {
+  for (const url of candidateUrls(p.baseUrl, '/models')) {
     try {
       const res = await fetch(url, { method: 'GET', headers });
       if (!res.ok) continue;
@@ -207,26 +230,6 @@ function getEffort(modelId) {
   return state.effortByModel[modelId] || 'Medium';
 }
 
-function setActiveCustomModel(providerId, modelId, effort) {
-  const eff = effort || getEffort(modelId);
-  state.effortByModel[modelId] = eff;
-  state.active = { providerId, modelId, effort: eff };
-  if (!isPinned(providerId, modelId)) {
-    state.pinnedKeys.push(modelKey(providerId, modelId));
-  }
-  saveJson(STATE_KEY, state);
-  updateComposerChip();
-  syncComposerButton();
-  enhanceAllMenus(true);
-  const modal = document.getElementById('agy-cm-modal');
-  if (modal && modal.classList.contains('open')) {
-    renderModelPickerList(modal.querySelector('#agy-cm-models'));
-  }
-  window.dispatchEvent(
-    new CustomEvent('agy:custom-model-selected', { detail: getActiveConfig() })
-  );
-}
-
 function getActiveConfig() {
   if (!state.active) return null;
   const p = providers.find((x) => x.id === state.active.providerId);
@@ -241,14 +244,62 @@ function getActiveConfig() {
   };
 }
 
+function setActiveCustomModel(providerId, modelId, effort) {
+  const eff = effort || getEffort(modelId);
+  state.effortByModel[modelId] = eff;
+  state.active = { providerId, modelId, effort: eff };
+  if (!isPinned(providerId, modelId)) {
+    state.pinnedKeys.push(modelKey(providerId, modelId));
+  }
+  saveJson(STATE_KEY, state);
+  syncComposerButton();
+  updateChatHeader();
+  enhanceAllMenus(true);
+  const modal = document.getElementById('agy-cm-modal');
+  if (modal && modal.classList.contains('open')) {
+    renderModelPickerList(modal.querySelector('#agy-cm-models'));
+  }
+  window.dispatchEvent(
+    new CustomEvent('agy:custom-model-selected', { detail: getActiveConfig() })
+  );
+}
+
+function clearActiveCustomModel() {
+  state.active = null;
+  saveJson(STATE_KEY, state);
+  // Restore hidden native composer button contents
+  document.querySelectorAll('[data-agy-cm-btn-sig]').forEach((b) => {
+    const ov = b.querySelector('.agy-cm-composer-overlay');
+    if (ov) ov.remove();
+    Array.from(b.children).forEach((ch) => {
+      if (ch.dataset && ch.dataset.agyCmHidden === '1') {
+        ch.style.display = '';
+        delete ch.dataset.agyCmHidden;
+      }
+    });
+    delete b.dataset.agyCmBtnSig;
+  });
+  updateChatHeader();
+  enhanceAllMenus(true);
+}
+
 function injectStyles() {
   if (document.getElementById('agy-cm-style')) return;
   const st = document.createElement('style');
   st.id = 'agy-cm-style';
   st.textContent = `
+    #agy-cm-wall {
+      position: fixed; inset: 0; z-index: 0; pointer-events: none;
+      background-size: cover; background-position: center; background-repeat: no-repeat;
+      display: none;
+    }
+    html.agy-cm-has-wall, html.agy-cm-has-wall body, html.agy-cm-has-wall #root {
+      background: transparent !important;
+    }
+    #root { position: relative; z-index: 1; }
     .agy-cm-sep { height: 1px; background: rgba(255,255,255,0.08); margin: 6px 8px; }
     .agy-cm-row {
-      display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+      display: flex; align-items: center; gap: 8px; padding: 8px 12px;
       border-radius: 6px; cursor: pointer; font-size: 13px; color: #e5e7eb;
       user-select: none; position: relative;
     }
@@ -259,8 +310,8 @@ function injectStyles() {
       align-items: center; justify-content: center; flex-shrink: 0;
     }
     .agy-cm-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .agy-cm-eff { color: #9ca3af; font-size: 12px; }
-    .agy-cm-check { color: #e5e7eb; font-size: 12px; margin-left: 2px; }
+    .agy-cm-eff { color: #9ca3af; font-size: 12px; flex-shrink: 0; }
+    .agy-cm-check { color: #38bdf8; font-size: 12px; margin-left: 2px; flex-shrink: 0; }
     .agy-cm-pin { width: 15px; height: 15px; accent-color: #38bdf8; cursor: pointer; flex-shrink: 0; }
     .agy-cm-refresh {
       margin-left: auto; background: transparent; border: 0; color: #9ca3af;
@@ -278,46 +329,62 @@ function injectStyles() {
     #agy-cm-effort-pop .agy-cm-ep-title {
       font-size: 11px; color: #9ca3af; padding: 4px 8px 6px;
     }
-    #agy-cm-fab {
-      position: fixed; right: 12px; bottom: 84px; z-index: 2147483600;
-      background: rgba(24,27,34,0.92); border: 1px solid rgba(255,255,255,0.14);
-      color: #e5e7eb; border-radius: 999px; padding: 6px 10px; font-size: 11px;
-      cursor: pointer; backdrop-filter: blur(8px); max-width: 65vw;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    #agy-cm-dock {
+      position: fixed; right: 10px; top: 8px; z-index: 2147483590;
+      display: flex; gap: 6px; align-items: center;
     }
-    #agy-cm-modal {
+    .agy-cm-pill {
+      background: rgba(18,21,28,0.88); border: 1px solid rgba(255,255,255,0.14);
+      color: #e5e7eb; border-radius: 999px; padding: 5px 9px; font-size: 11px;
+      cursor: pointer; backdrop-filter: blur(8px);
+    }
+    #agy-cm-modal, #agy-cm-chat {
       position: fixed; inset: 0; z-index: 2147483646; display: none;
-      background: rgba(0,0,0,0.68); align-items: center; justify-content: center; padding: 12px;
+      background: rgba(0,0,0,0.72); align-items: center; justify-content: center; padding: 10px;
     }
-    #agy-cm-modal.open { display: flex; }
+    #agy-cm-modal.open, #agy-cm-chat.open { display: flex; }
     .agy-cm-card {
-      width: 100%; max-width: 440px; max-height: 86vh; overflow: auto;
-      background: #16181d; border: 1px solid rgba(255,255,255,0.12);
+      width: 100%; max-width: 460px; max-height: 88vh; overflow: auto;
+      background: #14171d; border: 1px solid rgba(255,255,255,0.12);
       border-radius: 12px; padding: 14px; color: #e5e7eb; font-size: 13px;
     }
+    .agy-cm-chat-card {
+      display: flex; flex-direction: column; width: 100%; max-width: 520px; height: 86vh;
+      background: rgba(16,19,25,0.94); border: 1px solid rgba(255,255,255,0.14);
+      border-radius: 14px; padding: 12px; color: #e5e7eb; backdrop-filter: blur(10px);
+    }
+    #agy-cm-chat-log {
+      flex: 1; overflow: auto; padding: 8px 4px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .agy-cm-msg {
+      padding: 8px 11px; border-radius: 10px; font-size: 13px; line-height: 1.45;
+      white-space: pre-wrap; word-break: break-word; max-width: 90%;
+    }
+    .agy-cm-msg.user { align-self: flex-end; background: #2563eb; color: #fff; }
+    .agy-cm-msg.assistant { align-self: flex-start; background: rgba(255,255,255,0.08); color: #f3f4f6; }
+    .agy-cm-msg.err { align-self: flex-start; background: rgba(239,68,68,0.2); color: #fca5a5; }
     .agy-cm-card input[type="text"],
     .agy-cm-card input[type="password"],
-    .agy-cm-card input:not([type]) {
-      width: 100%; background: #0d0f13; border: 1px solid rgba(255,255,255,0.12);
+    .agy-cm-card input:not([type]),
+    #agy-cm-chat-in {
+      width: 100%; background: #0d0f13; border: 1px solid rgba(255,255,255,0.14);
       color: #f3f4f6; border-radius: 6px; padding: 7px 9px; margin: 4px 0 8px; font-size: 12px;
     }
     .agy-cm-btn {
       background: #2563eb; color: #fff; border: 0; border-radius: 6px;
       padding: 6px 10px; font-size: 12px; cursor: pointer; margin-right: 6px;
     }
-    .agy-cm-btn.ghost { background: rgba(255,255,255,0.08); color: #e5e7eb; }
+    .agy-cm-btn.ghost { background: rgba(255,255,255,0.09); color: #e5e7eb; }
     .agy-cm-btn.danger { background: rgba(239,68,68,0.2); color: #fca5a5; }
     .agy-cm-pbox {
       border: 1px solid rgba(255,255,255,0.08); border-radius: 8px;
       padding: 10px; margin-bottom: 10px; background: rgba(255,255,255,0.02);
     }
     #agy-cm-models {
-      max-height: 240px; overflow: auto; border: 1px solid rgba(255,255,255,0.08);
-      border-radius: 8px; padding: 4px; background: rgba(0,0,0,0.2);
+      max-height: 220px; overflow: auto; border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 8px; padding: 4px; background: rgba(0,0,0,0.25);
     }
-    .agy-cm-eff-bar {
-      display: flex; gap: 4px; flex-wrap: wrap; margin: 6px 0 8px;
-    }
+    .agy-cm-eff-bar { display: flex; gap: 4px; flex-wrap: wrap; margin: 6px 0 8px; }
     .agy-cm-eff-pill {
       padding: 4px 8px; border-radius: 6px; font-size: 11px; cursor: pointer;
       background: rgba(255,255,255,0.07); color: #cbd5e1; border: 1px solid transparent;
@@ -327,8 +394,8 @@ function injectStyles() {
     }
     .agy-cm-composer-overlay {
       display: inline-flex; align-items: center; gap: 5px;
-      font-size: 12px; color: #f3f4f6; margin-left: 2px;
-      max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-size: 12px; color: #f3f4f6; max-width: 175px;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
   `;
   document.head.appendChild(st);
@@ -369,42 +436,48 @@ function openEffortPop(anchorEl, providerId, modelId) {
   effortPop = pop;
 }
 
-function findModelMenuContainers() {
-  const candidates = [];
+function findModelMenuInfo() {
+  const results = [];
   const viewUsageEls = [];
   const nodes = document.querySelectorAll('div, span, button');
   for (const el of nodes) {
-    if (el.closest('#agy-cm-modal') || el.closest('#agy-cm-effort-pop')) continue;
+    if (el.closest('#agy-cm-modal') || el.closest('#agy-cm-chat') || el.closest('#agy-cm-effort-pop')) continue;
     if (el.children.length === 0 && el.textContent && el.textContent.trim() === 'View Usage') {
       viewUsageEls.push(el);
     }
   }
   for (const vu of viewUsageEls) {
+    let row = vu;
+    let menu = null;
     let p = vu.parentElement;
-    for (let depth = 0; depth < 7 && p && p !== document.body; depth++) {
+    for (let depth = 0; depth < 8 && p && p !== document.body; depth++) {
       const txt = p.textContent || '';
-      if (txt.includes('Model') && p.offsetWidth >= 180 && p.offsetWidth <= 540 && p.offsetHeight >= 120 && p.offsetHeight <= 860) {
-        if (!candidates.includes(p)) candidates.push(p);
+      if (txt.includes('Model') && p.offsetWidth >= 180 && p.offsetWidth <= 560 && p.offsetHeight >= 120 && p.offsetHeight <= 920) {
+        menu = p;
         break;
       }
+      row = p;
       p = p.parentElement;
     }
+    if (menu && row && row.parentElement) {
+      results.push({ menu, viewUsageRow: row });
+    }
   }
-  return candidates;
+  return results;
 }
 
-function renderCustomSection(container, force) {
+function renderCustomSection(info, force) {
+  const { menu, viewUsageRow } = info;
   const sig = currentSignature();
-  if (!force && container.dataset.agyCmSig === sig && container.querySelector('.agy-cm-section')) {
+  if (!force && menu.dataset.agyCmSig === sig && menu.querySelector('.agy-cm-section')) {
     return;
   }
 
   isMutating = true;
   try {
-    const old = container.querySelector('.agy-cm-section');
-    if (old) old.remove();
+    menu.querySelectorAll('.agy-cm-section').forEach((n) => n.remove());
 
-    const headerCandidates = container.querySelectorAll('div, span, h2, h3');
+    const headerCandidates = menu.querySelectorAll('div, span, h2, h3');
     for (const h of headerCandidates) {
       if (h.children.length === 0 && h.textContent.trim() === 'Model') {
         const row = h.parentElement;
@@ -454,6 +527,17 @@ function renderCustomSection(container, force) {
         };
         sec.appendChild(row);
       }
+
+      const openChatRow = document.createElement('div');
+      openChatRow.className = 'agy-cm-row';
+      openChatRow.style.color = '#38bdf8';
+      openChatRow.style.fontSize = '12px';
+      openChatRow.textContent = '💬 Chat with selected custom model';
+      openChatRow.onclick = (e) => {
+        e.stopPropagation();
+        openChat();
+      };
+      sec.appendChild(openChatRow);
     }
 
     const manage = document.createElement('div');
@@ -467,18 +551,24 @@ function renderCustomSection(container, force) {
     };
     sec.appendChild(manage);
 
-    const usageEl = Array.from(container.querySelectorAll('div, button, span')).find(
-      (x) => x.children.length === 0 && x.textContent.trim() === 'View Usage'
-    );
-    if (usageEl && usageEl.parentElement && usageEl.parentElement.parentElement === container) {
-      container.insertBefore(sec, usageEl.parentElement);
-    } else {
-      container.appendChild(sec);
-    }
-    container.dataset.agyCmSig = sig;
+    // Strictly insert ABOVE the "View Usage" row (below built-in Google models)
+    viewUsageRow.parentElement.insertBefore(sec, viewUsageRow);
+    menu.dataset.agyCmSig = sig;
   } finally {
     isMutating = false;
   }
+}
+
+function isInsideMenuOrDialog(el) {
+  let p = el;
+  while (p && p !== document.body) {
+    const role = p.getAttribute && p.getAttribute('role');
+    if (role === 'dialog' || role === 'menu' || role === 'listbox') return true;
+    const txt = p.textContent || '';
+    if (txt.includes('View Usage') && p.offsetHeight > 120) return true;
+    p = p.parentElement;
+  }
+  return false;
 }
 
 function syncComposerButton() {
@@ -486,7 +576,12 @@ function syncComposerButton() {
   const sig = `${state.active.modelId}|${state.active.effort}`;
   const btns = document.querySelectorAll('button');
   for (const b of btns) {
-    if (b.closest('#agy-cm-modal') || b.closest('#agy-cm-effort-pop') || b.id === 'agy-cm-fab') continue;
+    if (b.closest('#agy-cm-modal') || b.closest('#agy-cm-chat') || b.closest('#agy-cm-effort-pop') || b.closest('#agy-cm-dock')) continue;
+    // CRITICAL: never touch buttons inside the Model menu / bottom sheet!
+    if (isInsideMenuOrDialog(b)) continue;
+    const rect = b.getBoundingClientRect();
+    if (rect.height === 0 || rect.height > 48 || rect.width > 290) continue;
+    if (rect.bottom < window.innerHeight - 280) continue;
     const t = (b.textContent || '').trim();
     if (!/(Gemini|Claude|Orchestrator|DeepSeek|GPT|GLM|MiniMax|Muse)/i.test(t)) continue;
     if (!/(Low|Medium|High|Extra|Max)/i.test(t)) continue;
@@ -495,15 +590,17 @@ function syncComposerButton() {
     try {
       let ov = b.querySelector('.agy-cm-composer-overlay');
       if (!ov) {
-        Array.from(b.childNodes).forEach((ch) => {
-          if (ch.nodeType === 1) ch.style.display = 'none';
-          else if (ch.nodeType === 3 && ch.textContent.trim()) ch.textContent = '';
+        Array.from(b.children).forEach((ch) => {
+          if (ch.style.display !== 'none') {
+            ch.style.display = 'none';
+            ch.dataset.agyCmHidden = '1';
+          }
         });
         ov = document.createElement('span');
         ov.className = 'agy-cm-composer-overlay';
         b.appendChild(ov);
       }
-      ov.innerHTML = `${providerSvg(state.active.modelId)}<span>${escapeAttr(state.active.modelId)}</span><span class="agy-cm-eff">${escapeAttr(state.active.effort)}</span>`;
+      ov.innerHTML = `${providerSvg(state.active.modelId)}<span style="overflow:hidden;text-overflow:ellipsis">${escapeAttr(state.active.modelId)}</span><span class="agy-cm-eff">${escapeAttr(state.active.effort)}</span>`;
       b.dataset.agyCmBtnSig = sig;
     } finally {
       isMutating = false;
@@ -513,8 +610,8 @@ function syncComposerButton() {
 
 function enhanceAllMenus(force) {
   if (isMutating) return;
-  for (const c of findModelMenuContainers()) {
-    renderCustomSection(c, !!force);
+  for (const info of findModelMenuInfo()) {
+    renderCustomSection(info, !!force);
   }
   syncComposerButton();
 }
@@ -525,12 +622,6 @@ function scheduleEnhance() {
     enhanceTimer = null;
     enhanceAllMenus(false);
   }, 120);
-}
-
-function updateComposerChip() {
-  const fab = document.getElementById('agy-cm-fab');
-  if (!fab) return;
-  fab.textContent = '⚙ Providers';
 }
 
 function renderModelPickerList(box) {
@@ -554,7 +645,6 @@ function renderModelPickerList(box) {
     cb.type = 'checkbox';
     cb.className = 'agy-cm-pin';
     cb.checked = pinned;
-    cb.title = 'Show in Model menu';
     cb.onclick = (e) => {
       e.stopPropagation();
       togglePin(p.id, m.id, cb.checked);
@@ -583,9 +673,7 @@ function renderModelPickerList(box) {
       row.appendChild(ck);
     }
 
-    row.onclick = () => {
-      setActiveCustomModel(p.id, m.id, eff);
-    };
+    row.onclick = () => setActiveCustomModel(p.id, m.id, eff);
     box.appendChild(row);
   }
 }
@@ -643,14 +731,110 @@ function renderModalBody(body, statusEl) {
   });
 }
 
-function ensureModalAndFab() {
-  if (!document.getElementById('agy-cm-fab')) {
-    const fab = document.createElement('button');
-    fab.id = 'agy-cm-fab';
-    fab.onclick = () => openModal();
-    document.body.appendChild(fab);
-    updateComposerChip();
+function updateChatHeader() {
+  const el = document.getElementById('agy-cm-chat-title');
+  if (!el) return;
+  const cfg = getActiveConfig();
+  el.textContent = cfg ? `${cfg.modelId} · ${cfg.effort}` : 'No custom model selected';
+}
+
+function renderChatLog() {
+  const log = document.getElementById('agy-cm-chat-log');
+  if (!log) return;
+  log.innerHTML = '';
+  for (const m of chatMessages) {
+    const div = document.createElement('div');
+    div.className = 'agy-cm-msg ' + m.role;
+    div.textContent = m.content;
+    log.appendChild(div);
   }
+  log.scrollTop = log.scrollHeight;
+}
+
+async function sendDirectChat() {
+  if (chatBusy) return;
+  const cfg = getActiveConfig();
+  const inp = document.getElementById('agy-cm-chat-in');
+  const prompt = (inp && inp.value || '').trim();
+  if (!prompt) return;
+  if (!cfg) {
+    chatMessages.push({ role: 'err', content: 'Select a custom model first in ⚙ Providers.' });
+    renderChatLog();
+    return;
+  }
+
+  inp.value = '';
+  chatMessages.push({ role: 'user', content: prompt });
+  const reply = { role: 'assistant', content: '...' };
+  chatMessages.push(reply);
+  renderChatLog();
+  chatBusy = true;
+
+  const payload = {
+    model: cfg.modelId,
+    messages: chatMessages
+      .filter((x) => x.role === 'user' || x.role === 'assistant')
+      .slice(0, -1)
+      .map((x) => ({ role: x.role, content: x.content })),
+    stream: false
+  };
+  if (EFFORT_MAP[cfg.effort]) payload.reasoning_effort = EFFORT_MAP[cfg.effort];
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (cfg.apiKey) headers['Authorization'] = 'Bearer ' + cfg.apiKey.trim();
+
+  let done = false;
+  for (const url of candidateUrls(cfg.baseUrl, '/chat/completions')) {
+    try {
+      const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
+      const data = await res.json();
+      if (!res.ok) throw new Error((data && data.error && (data.error.message || data.error)) || ('HTTP ' + res.status));
+      reply.content = (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || JSON.stringify(data);
+      done = true;
+      break;
+    } catch (_) {}
+  }
+
+  if (!done) {
+    try {
+      const pHeaders = { 'Content-Type': 'application/json', 'X-Target-Base-Url': cfg.baseUrl };
+      if (cfg.apiKey) pHeaders['Authorization'] = 'Bearer ' + cfg.apiKey.trim();
+      const res = await fetch(PROXY_FALLBACK + '/v1/chat/completions', {
+        method: 'POST',
+        headers: pHeaders,
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error((data && data.error && (data.error.message || data.error)) || ('HTTP ' + res.status));
+      reply.content = (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || JSON.stringify(data);
+      done = true;
+    } catch (err) {
+      reply.role = 'err';
+      reply.content = 'Request failed: ' + err.message + ' (check Base URL/Key or run env/custom_model_proxy.py)';
+    }
+  }
+
+  chatBusy = false;
+  renderChatLog();
+}
+
+function ensureDockAndModals() {
+  if (!document.getElementById('agy-cm-dock')) {
+    const dock = document.createElement('div');
+    dock.id = 'agy-cm-dock';
+    const bChat = document.createElement('button');
+    bChat.className = 'agy-cm-pill';
+    bChat.textContent = '💬 Custom';
+    bChat.onclick = () => openChat();
+    const bProv = document.createElement('button');
+    bProv.className = 'agy-cm-pill';
+    bProv.textContent = '⚙ Providers';
+    bProv.onclick = () => openModal();
+    dock.appendChild(bChat);
+    dock.appendChild(bProv);
+    document.body.appendChild(dock);
+  }
+
   if (!document.getElementById('agy-cm-modal')) {
     const modal = document.createElement('div');
     modal.id = 'agy-cm-modal';
@@ -664,6 +848,7 @@ function ensureModalAndFab() {
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
           <button class="agy-cm-btn ghost" id="agy-cm-add">+ Add Provider</button>
           <button class="agy-cm-btn" id="agy-cm-scan">↻ Scan All Models</button>
+          <button class="agy-cm-btn ghost" id="agy-cm-reset-google">Use Google Model</button>
         </div>
         <div id="agy-cm-status" style="font-size:11px;color:#9ca3af;margin:8px 0"></div>
         <div class="agy-cm-sep" style="margin:10px 0"></div>
@@ -674,6 +859,15 @@ function ensureModalAndFab() {
         <div class="agy-cm-eff-bar" id="agy-cm-eff-bar"></div>
         <input id="agy-cm-search" type="text" placeholder="Search model (e.g. deepseek, gpt, glm, claude)..." />
         <div id="agy-cm-models"></div>
+        <div class="agy-cm-sep" style="margin:12px 0"></div>
+        <strong style="font-size:13px">Background Theme (Local)</strong>
+        <div style="display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap">
+          <input id="agy-cm-wall-file" type="file" accept="image/*" style="font-size:11px;max-width:210px">
+          <button class="agy-cm-btn ghost" id="agy-cm-wall-clear" style="padding:4px 8px;font-size:11px">Remove BG</button>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:11px;color:#9ca3af;margin-top:6px">
+          Darkness <input id="agy-cm-wall-dim" type="range" min="0.3" max="0.92" step="0.02" value="${wallpaper.dim}" style="flex:1">
+        </label>
       </div>
     `;
     modal.onclick = (e) => {
@@ -681,6 +875,10 @@ function ensureModalAndFab() {
     };
     document.body.appendChild(modal);
     modal.querySelector('#agy-cm-close').onclick = () => modal.classList.remove('open');
+    modal.querySelector('#agy-cm-reset-google').onclick = () => {
+      clearActiveCustomModel();
+      modal.querySelector('#agy-cm-status').textContent = 'Switched back to Google built-in model.';
+    };
     modal.querySelector('#agy-cm-clear').onclick = () => {
       state.pinnedKeys = [];
       saveJson(STATE_KEY, state);
@@ -688,14 +886,7 @@ function ensureModalAndFab() {
       enhanceAllMenus(true);
     };
     modal.querySelector('#agy-cm-add').onclick = () => {
-      providers.push({
-        id: 'prov-' + Date.now(),
-        name: '',
-        baseUrl: '',
-        apiKey: '',
-        enabled: true,
-        models: []
-      });
+      providers.push({ id: 'prov-' + Date.now(), name: '', baseUrl: '', apiKey: '', enabled: true, models: [] });
       saveJson(STORE_KEY, providers);
       renderModalBody(modal.querySelector('#agy-cm-list'), modal.querySelector('#agy-cm-status'));
     };
@@ -703,7 +894,7 @@ function ensureModalAndFab() {
       const st = modal.querySelector('#agy-cm-status');
       st.textContent = 'Scanning /v1/models...';
       const r = await scanAllProviders();
-      st.textContent = `Done: ${r.total} model(s) found, ${r.errors} provider error(s). Check models below.`;
+      st.textContent = `Done: ${r.total} model(s) found, ${r.errors} error(s). Check models below.`;
       renderModalBody(modal.querySelector('#agy-cm-list'), st);
       renderModelPickerList(modal.querySelector('#agy-cm-models'));
       renderEffortBar(modal.querySelector('#agy-cm-eff-bar'));
@@ -712,11 +903,64 @@ function ensureModalAndFab() {
       modelFilter = e.target.value || '';
       renderModelPickerList(modal.querySelector('#agy-cm-models'));
     };
+    modal.querySelector('#agy-cm-wall-file').onchange = (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        wallpaper = { dataUrl: String(reader.result || ''), dim: Number(modal.querySelector('#agy-cm-wall-dim').value) || 0.72, enabled: true };
+        saveJson(WALL_KEY, wallpaper);
+        applyWallpaper();
+      };
+      reader.readAsDataURL(file);
+    };
+    modal.querySelector('#agy-cm-wall-dim').oninput = (e) => {
+      wallpaper.dim = Number(e.target.value) || 0.72;
+      saveJson(WALL_KEY, wallpaper);
+      applyWallpaper();
+    };
+    modal.querySelector('#agy-cm-wall-clear').onclick = () => {
+      wallpaper = { dataUrl: '', dim: 0.72, enabled: false };
+      saveJson(WALL_KEY, wallpaper);
+      applyWallpaper();
+    };
+  }
+
+  if (!document.getElementById('agy-cm-chat')) {
+    const chat = document.createElement('div');
+    chat.id = 'agy-cm-chat';
+    chat.innerHTML = `
+      <div class="agy-cm-chat-card">
+        <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px">
+          <strong id="agy-cm-chat-title" style="font-size:13px;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Custom Chat</strong>
+          <button class="agy-cm-btn ghost" id="agy-cm-chat-new" style="padding:4px 8px;font-size:11px">New</button>
+          <button class="agy-cm-btn ghost" id="agy-cm-chat-close" style="padding:4px 8px;font-size:11px;margin-right:0">Close</button>
+        </div>
+        <div id="agy-cm-chat-log"></div>
+        <div style="display:flex;gap:6px;align-items:center;margin-top:6px">
+          <input id="agy-cm-chat-in" type="text" placeholder="Ask selected custom model..." style="margin:0;flex:1">
+          <button class="agy-cm-btn" id="agy-cm-chat-send" style="margin:0">Send</button>
+        </div>
+      </div>
+    `;
+    chat.onclick = (e) => {
+      if (e.target === chat) chat.classList.remove('open');
+    };
+    document.body.appendChild(chat);
+    chat.querySelector('#agy-cm-chat-close').onclick = () => chat.classList.remove('open');
+    chat.querySelector('#agy-cm-chat-new').onclick = () => {
+      chatMessages = [];
+      renderChatLog();
+    };
+    chat.querySelector('#agy-cm-chat-send').onclick = () => sendDirectChat();
+    chat.querySelector('#agy-cm-chat-in').onkeydown = (e) => {
+      if (e.key === 'Enter') sendDirectChat();
+    };
   }
 }
 
 function openModal() {
-  ensureModalAndFab();
+  ensureDockAndModals();
   const modal = document.getElementById('agy-cm-modal');
   renderModalBody(modal.querySelector('#agy-cm-list'), modal.querySelector('#agy-cm-status'));
   renderModelPickerList(modal.querySelector('#agy-cm-models'));
@@ -724,9 +968,17 @@ function openModal() {
   modal.classList.add('open');
 }
 
+function openChat() {
+  ensureDockAndModals();
+  updateChatHeader();
+  renderChatLog();
+  document.getElementById('agy-cm-chat').classList.add('open');
+}
+
 function init() {
   injectStyles();
-  ensureModalAndFab();
+  applyWallpaper();
+  ensureDockAndModals();
   const mo = new MutationObserver(() => scheduleEnhance());
   mo.observe(document.body, { childList: true, subtree: true });
   document.addEventListener('click', (e) => {
@@ -740,8 +992,10 @@ function init() {
 window.__AGY_CUSTOM_MODELS__ = {
   getProviders: () => providers,
   getActiveConfig,
+  clearActiveCustomModel,
   scanAllProviders,
   openSettings: openModal,
+  openChat,
   proxyUrl: PROXY_FALLBACK
 };
 
